@@ -396,9 +396,9 @@ precision highp float;
 uniform sampler2D uTexA;
 uniform sampler2D uTexB;
 uniform sampler2D uTexC;
+uniform sampler2D uCloudTex;
 uniform vec3 uSunDir;
 uniform float uTime;
-uniform float uCloudBias;
 
 varying vec2 vUv;
 varying vec3 vNormalW;
@@ -443,20 +443,11 @@ float fbm3(vec3 p) {
 }
 
 void main() {
-  float lat = (vUv.y - 0.5) * 3.14159265;
-  float absLat = abs(lat) * 57.29578;
-
-  float moisture = texture2D(uTexA, vUv).b;
-  float ice = texture2D(uTexA, vUv).a;
   float storm = texture2D(uTexC, vUv).r;
-  float precip = texture2D(uTexB, vUv).a;
-
-  // Atmospheric circulation bands: wet ITCZ, clearer subtropics, storm-track cloud belts.
-  float itcz = exp(-pow(absLat / 8.5, 2.0));
-  float subtropics = 1.0 - 0.5 * exp(-pow((absLat - 24.0) / 9.0, 2.0));
-  float stormTracks = exp(-pow((absLat - 50.0) / 16.0, 2.0));
-  float band = 0.34 + 0.34 * itcz + 0.30 * stormTracks + 0.14 * moisture;
-  band *= subtropics;
+  // Cloud cover from the simulation engine. This is the same field used in the
+  // shortwave radiative balance, so the visible deck follows the model, not a
+  // separate procedural cover.
+  float cover = clamp(texture2D(uCloudTex, vUv).r, 0.0, 1.0);
 
   vec3 p = normalize(vWorldPos);
   vec3 drift = vec3(uTime * 0.006, 0.0, uTime * 0.004);
@@ -468,7 +459,10 @@ void main() {
   float stormN = texture2D(uTexC, vUv + vec2(0.0, texel.y * 1.5)).r;
   float stormS = texture2D(uTexC, vUv - vec2(0.0, texel.y * 1.5)).r;
 
-  float density = mix(base, detail, 0.42) * 1.05 + band * 0.82 - 0.64 + uCloudBias * 0.35 + precip * 0.18;
+  // Billowy shaping field: only the texture of the clouds, not their amount.
+  float shape = mix(base, detail, 0.42);
+  float arms = 0.0;
+  float eye = 0.0;
 
   // Cyclones: swirl high-detail cloud bands around the local storm-field gradient and
   // clear a small eye at the pressure peak. The pattern is anchored to each storm cell,
@@ -483,14 +477,18 @@ void main() {
     vec2 reach = rot * texel * (1.8 + 2.6 * storm);
     float armA = texture2D(uTexC, vUv + reach).r;
     float armB = texture2D(uTexC, vUv - reach).r;
-    float arms = smoothstep(0.06, 0.5, armA - armB + 0.22);
-    density += storm * (0.26 + 0.34 * arms + 0.22 * detail) * smoothstep(0.2, 0.55, storm);
-    float eye = smoothstep(0.62, 0.9, storm) * (1.0 - smoothstep(0.04, 0.22, gradMag));
-    density -= eye * 0.32;
+    arms = smoothstep(0.06, 0.5, armA - armB + 0.22) * smoothstep(0.2, 0.55, storm);
+    eye = smoothstep(0.62, 0.9, storm) * (1.0 - smoothstep(0.04, 0.22, gradMag));
   }
 
-  float alpha = smoothstep(0.3, 0.64, density);
-  alpha = clamp(alpha * (0.64 + 30.0 * storm * 0.01), 0.0, 0.94);
+  // Coverage sets how much of the cell is cloud; the noise and storm arms only
+  // shape the edges inside that cover.
+  float billow = smoothstep(0.24, 0.76, shape + arms * 0.22);
+  float body = cover * (0.5 + 0.75 * billow);
+  float alpha = smoothstep(0.0, 0.9, body);
+  alpha *= 0.55 + 0.45 * smoothstep(0.15, 0.75, cover);
+  alpha *= 1.0 - 0.55 * eye;
+  alpha = clamp(alpha, 0.0, 0.94);
 
   vec3 N = normalize(vNormalW);
   vec3 L = normalize(uSunDir);
