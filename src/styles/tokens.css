@@ -1,0 +1,29 @@
+:root {
+  --bg-space: #07090C;
+  --bg-space-zenith: #0C1016;
+  --surface-rail: rgba(11, 14, 18, 0.8);
+  --surface-dock: rgba(11, 14, 18, 0.86);
+  --surface-elevated: rgba(18, 22, 28, 0.92);
+
+  --ink-primary: #eae6df;
+  --ink-secondary: rgba(234, 230, 223, 0.62);
+  --ink-muted: rgba(234, 230, 223, 0.36);
+  --rule-hairline: rgba(234, 230, 223, 0.14);
+  --rule-strong: rgba(234, 230, 223, 0.28);
+
+  --sig-biosphere: #6fa37f;
+  --sig-cryo: #66a3cc;
+  --sig-thermal: #e2a23b;
+  --sig-critical: #e04a2a;
+  --sig-carbon: #c28a5b;
+
+  --font-display: 'Space Grotesk', system-ui, sans-serif;
+  --font-body: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  --ease-instrument: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-snap: cubic-bezier(0.16, 1, 0.3, 1);
+  --t-fast: 140ms;
+  --t-med: 280ms;
+  --t-slow: 520ms;
+}

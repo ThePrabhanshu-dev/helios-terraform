@@ -1,0 +1,15 @@
+node_modules
+dist
+dist-ssr
+*.local
+.DS_Store
+.eslintcache
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+.freebuff
+.qa
+
+# IDE / local site metadata
+sites.json
