@@ -48,9 +48,11 @@ export class PlanetScene {
   private readonly texA: THREE.DataTexture;
   private readonly texB: THREE.DataTexture;
   private readonly texC: THREE.DataTexture;
+  private readonly cloudTex: THREE.DataTexture;
   private readonly texAData: Uint8Array;
   private readonly texBData: Uint8Array;
   private readonly texCData: Uint8Array;
+  private readonly cloudTexData: Uint8Array;
   private readonly atmosphere: AtmosphereLayer;
   private readonly clouds: CloudLayer;
   private readonly stars: Starfield;
@@ -167,9 +169,11 @@ export class PlanetScene {
     this.texAData = new Uint8Array(CELL_COUNT * 4);
     this.texBData = new Uint8Array(CELL_COUNT * 4);
     this.texCData = new Uint8Array(CELL_COUNT * 4);
+    this.cloudTexData = new Uint8Array(CELL_COUNT * 4);
     this.texA = this.makeDataTexture(this.texAData);
     this.texB = this.makeDataTexture(this.texBData);
     this.texC = this.makeDataTexture(this.texCData);
+    this.cloudTex = this.makeDataTexture(this.cloudTexData);
 
     this.planetGeometry = new THREE.SphereGeometry(1.0, 192, 128);
     this.planetMaterial = new THREE.ShaderMaterial({
@@ -190,7 +194,7 @@ export class PlanetScene {
     this.planet.renderOrder = 1;
 
     this.stars = new Starfield();
-    this.clouds = new CloudLayer(this.texA, this.texB, this.texC);
+    this.clouds = new CloudLayer(this.texA, this.texB, this.texC, this.cloudTex);
     this.atmosphere = new AtmosphereLayer();
     this.wind = new WindParticles();
     this.markers = new EventMarkers();
@@ -203,7 +207,7 @@ export class PlanetScene {
     this.scene.add(this.markers.group);
 
     this.updateTextures();
-    this.clouds.update(0, this.sunDir, this.engine.params.cloudAlbedoBias);
+    this.clouds.update(0, this.sunDir);
     this.atmosphere.update(this.sunDir, 0);
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
@@ -317,10 +321,9 @@ export class PlanetScene {
     this.camUpVec.crossVectors(camDir, this.camRightVec).normalize();
     this.sunDir.copy(camDir).addScaledVector(this.camRightVec, -0.62).addScaledVector(this.camUpVec, 0.42).normalize();
 
-    const p = this.engine.params;
     this.planetMaterial.uniforms.uTime!.value = t;
     this.planetMaterial.uniforms.uLayerMode!.value = this.layerMode;
-    this.clouds.update(t, this.sunDir, p.cloudAlbedoBias * 1.15 + 0.06);
+    this.clouds.update(t, this.sunDir);
     this.atmosphere.update(this.sunDir, clamp(this.engine.telemetry.planetaryAlbedo - 0.3, 0, 0.4));
     this.stars.update(motionDt);
     this.wind.update(motionDt, this.engine);
@@ -396,6 +399,7 @@ export class PlanetScene {
     const A = this.texAData;
     const B = this.texBData;
     const C = this.texCData;
+    const D = this.cloudTexData;
     for (let i = 0; i < CELL_COUNT; i += 1) {
       const j = i * 4;
       const e = clamp(b.elevation[i]!, -1, 1);
@@ -416,10 +420,18 @@ export class PlanetScene {
       C[j + 1] = Math.round(clamp(b.fire[i]!, 0, 1) * 255);
       C[j + 2] = Math.round(clamp(b.aerosol[i]!, 0, 1) * 255);
       C[j + 3] = Math.round(clamp(Math.hypot(b.windU[i]!, b.windV[i]!), 0, 1) * 255);
+
+      // Cloud cover: same buffer the radiative balance reads.
+      const cloud = Math.round(clamp(b.cloud[i]!, 0, 1) * 255);
+      D[j] = cloud;
+      D[j + 1] = cloud;
+      D[j + 2] = cloud;
+      D[j + 3] = 255;
     }
     this.texA.needsUpdate = true;
     this.texB.needsUpdate = true;
     this.texC.needsUpdate = true;
+    this.cloudTex.needsUpdate = true;
   }
 
   // ---------------------------------------------------------------------------
@@ -574,6 +586,7 @@ export class PlanetScene {
     this.texA.dispose();
     this.texB.dispose();
     this.texC.dispose();
+    this.cloudTex.dispose();
     this.clouds.dispose();
     this.atmosphere.dispose();
     this.stars.dispose();
@@ -583,4 +596,3 @@ export class PlanetScene {
     if (el.parentElement === this.container) this.container.removeChild(el);
   }
 }
-
