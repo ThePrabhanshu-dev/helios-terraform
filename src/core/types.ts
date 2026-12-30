@@ -100,7 +100,7 @@ export interface HistoryPoint {
   tempAnomalyC: number;
   co2Ppm: number;
   iceCoverPct: number;
-  seaLevelAnomalyM: number;
+  seaLevelM: number;
   radiativeForcingWm2: number;
   planetaryAlbedo: number;
 }

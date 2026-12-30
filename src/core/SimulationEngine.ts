@@ -66,7 +66,18 @@ const MAX_HISTORY = 200;
 const MAX_EVENTS = 80;
 const MAX_MARKERS = 96;
 const MAX_UNDO = 12;
-const LAMBDA = 0.8;
+const LAMBDA = 0.62;
+const PREINDUSTRIAL_ALBEDO = 0.30;
+const ALBEDO_FEEDBACK_SCALE = 0.22;
+// Cloud radiative coupling. Cloud cover is a diagnostic of moisture, precipitation,
+// storm activity and the circulation belts. Clouds reflect more shortwave than the
+// surface below them, so cloud changes alter planetary albedo and the energy balance.
+const CLOUD_RADIATIVE_EFFICIENCY = 0.50;
+const CLOUD_BASE_REFLECTANCE = 0.52;
+const CLOUD_BIAS_REFLECTANCE = 0.14;
+const CLOUD_BIAS_COVER = 0.30;
+const PREINDUSTRIAL_CLOUD_COVER = 0.37;
+const CLOUD_FORCING_LIMIT_WM2 = 8;
 
 function ageTooOld(age: number, maxLife: number): boolean {
   return age > maxLife;
@@ -87,6 +98,7 @@ function createBuffers(): GridBuffers {
     stormEnergy: new Float32Array(CELL_COUNT),
     fire: new Float32Array(CELL_COUNT),
     albedo: new Float32Array(CELL_COUNT),
+    cloud: new Float32Array(CELL_COUNT),
     aerosol: new Float32Array(CELL_COUNT),
     dacMask: new Float32Array(CELL_COUNT),
   };
@@ -160,6 +172,8 @@ export class SimulationEngine {
   private anomalyC = 1.2;
   private forcingWm2 = 0;
   private planetaryAlbedo = 0.3;
+  private meanSurfaceAlbedo = 0.3;
+  private meanCloudAlbedoAnomaly = 0;
   private meanAerosol = 0.03;
   private meanVegetation = 0.12;
   private iceCoverPct = 0;
@@ -419,6 +433,7 @@ export class SimulationEngine {
           0,
           1,
         );
+        b.cloud[i] = this.computeCloudCover(latDeg, moisture, b.precipitation[i]!, stormSeed);
         b.carbonFlux[i] = clamp(
           isOcean ? -0.03 - 0.0002 * Math.max(0, scenario.co2Ppm - 280) : -veg * 0.02 + pop * 0.03,
           -1,
@@ -426,6 +441,27 @@ export class SimulationEngine {
         );
       }
     }
+  }
+
+  private cloudReflectance(): number {
+    return clamp(CLOUD_BASE_REFLECTANCE + CLOUD_BIAS_REFLECTANCE * this.params.cloudAlbedoBias, 0.42, 0.62);
+  }
+
+  private computeCloudCover(latDeg: number, moisture: number, precip: number, storm: number): number {
+    const absLat = Math.abs(latDeg);
+    const itcz = Math.exp(-((latDeg / 10) ** 2));
+    const stormTrack = Math.exp(-(((absLat - 52) / 18) ** 2));
+    const humid = smoothstep(0.18, 0.9, moisture);
+    const rain = clamp(precip, 0, 1);
+    const raw =
+      0.26 +
+      0.18 * itcz +
+      0.10 * stormTrack +
+      0.08 * humid +
+      0.12 * rain +
+      0.40 * clamp(storm, 0, 1);
+    const biasScale = clamp(1 + CLOUD_BIAS_COVER * this.params.cloudAlbedoBias, 0.9, 1.1);
+    return clamp(raw * biasScale, 0.02, 0.95);
   }
 
   private computeAlbedoFor(elev: number, ice: number, veg: number, moisture: number, mirror: number): number {
@@ -460,24 +496,44 @@ export class SimulationEngine {
   private recomputeAggregates(): void {
     const b = this.buffers;
     let total = 0;
-    let albedoSum = 0;
+    let surfaceAlbedoSum = 0;
+    let toaAlbedoSum = 0;
+    let cloudAnomalySum = 0;
     let iceSum = 0;
     let aerosolSum = 0;
     let vegSum = 0;
+    const cloudReflect = this.cloudReflectance();
+    const refCloudEffect = PREINDUSTRIAL_CLOUD_COVER * CLOUD_RADIATIVE_EFFICIENCY;
     for (let gy = 0; gy < GRID_H; gy += 1) {
       const w = CELL_AREA_WEIGHT[gy]!;
       const row = gy * GRID_W;
       for (let gx = 0; gx < GRID_W; gx += 1) {
         const i = row + gx;
         total += w;
-        albedoSum += w * b.albedo[i]!;
+        const surfaceAlbedo = b.albedo[i]!;
+        const cloud = clamp(b.cloud[i]!, 0, 1);
+        // Effective cloud fraction: cloud cover times its radiative efficiency.
+        const cloudEffect = cloud * CLOUD_RADIATIVE_EFFICIENCY;
+        // Two-layer shortwave albedo: cloud reflects over the surface below it.
+        const toaAlbedo = surfaceAlbedo * (1 - cloudEffect) + cloudReflect * cloudEffect;
+        // Cloud shortwave anomaly compared with the pre-industrial cloud state
+        // (fixed cover and reflectance). Surface-albedo changes alone cancel out.
+        const cloudAnomaly =
+          cloudEffect * cloudReflect -
+          refCloudEffect * CLOUD_BASE_REFLECTANCE -
+          surfaceAlbedo * (cloudEffect - refCloudEffect);
+        surfaceAlbedoSum += w * surfaceAlbedo;
+        toaAlbedoSum += w * toaAlbedo;
+        cloudAnomalySum += w * cloudAnomaly;
         iceSum += w * b.ice[i]!;
         aerosolSum += w * b.aerosol[i]!;
         vegSum += w * b.vegetation[i]!;
       }
     }
     const inv = total > 0 ? 1 / total : 0;
-    this.planetaryAlbedo = albedoSum * inv;
+    this.meanSurfaceAlbedo = surfaceAlbedoSum * inv;
+    this.planetaryAlbedo = toaAlbedoSum * inv;
+    this.meanCloudAlbedoAnomaly = cloudAnomalySum * inv;
     this.iceCoverPct = iceSum * inv * 100;
     this.meanAerosol = aerosolSum * inv;
     this.meanVegetation = vegSum * inv;
@@ -488,7 +544,9 @@ export class SimulationEngine {
     const fCo2 = 5.35 * Math.log(this.co2Ppm / BASELINE_CO2_PPM);
     const fCh4 = 0.036 * (Math.sqrt(this.ch4Ppb) - Math.sqrt(BASELINE_CH4_PPB));
     const fSolar = 340 * (1 - this.planetaryAlbedo) * (this.params.solarMultiplier - 1);
-    const fAero = -4.2 * this.meanAerosol - 18 * this.params.cloudAlbedoBias;
+    // Cloud albedo bias acts through cloud cover and cloud reflectance in the
+    // shortwave balance (see stepYear), so it is not double-counted here.
+    const fAero = -4.2 * this.meanAerosol;
     return fCo2 + fCh4 + fSolar + fAero;
   }
 
@@ -528,7 +586,25 @@ export class SimulationEngine {
     const b = this.buffers;
     this.recomputeAggregates();
     this.forcingWm2 = this.computeForcing();
-    const fNet = this.forcingWm2;
+    // Ice-albedo feedback on the global energy balance: bright ice reflects shortwave
+    // energy (cooling), dark ocean/land absorbs it (warming). The reference surface
+    // albedo is the pre-industrial 0.30, so a snowball world stays cold and a warm
+    // world darkens.
+    const albedoFeedbackWm2 = clamp(
+      -ALBEDO_FEEDBACK_SCALE * 340 * (this.meanSurfaceAlbedo - PREINDUSTRIAL_ALBEDO),
+      -5,
+      5,
+    );
+    // Cloud shortwave forcing: cloud cover and reflectance changes relative to the
+    // pre-industrial cloud state. More cloud cover (or brighter clouds) raises
+    // planetary albedo and cools the planet; less cloud cover warms it. This is a
+    // direct radiative term, not only a feedback.
+    const cloudForcingWm2 = clamp(
+      -340 * this.meanCloudAlbedoAnomaly,
+      -CLOUD_FORCING_LIMIT_WM2,
+      CLOUD_FORCING_LIMIT_WM2,
+    );
+    const fNet = this.forcingWm2 + albedoFeedbackWm2 + cloudForcingWm2;
 
     // Global thermal inertia with ocean mixed-layer damping.
     const tauOcean = 18 / Math.max(0.25, this.params.oceanHeatUptake);
@@ -562,6 +638,9 @@ export class SimulationEngine {
     const aerosolDecay = Math.exp(-dt / 3.4);
     const iceBoost = this.scenario.iceBoost;
     const co2Sink = -0.035 - 0.00025 * Math.max(0, this.co2Ppm - BASELINE_CO2_PPM);
+    // CO2 fertilisation: land photosynthesis responds to the logarithm of CO2, with
+    // nutrient limitation kept inside the fertility factor per cell.
+    const co2Fert = clamp(1 + 1.15 * Math.log(this.co2Ppm / BASELINE_CO2_PPM), 0.55, 2.2);
     const yearKey = Math.floor(this.year);
 
     for (let gy = 0; gy < GRID_H; gy += 1) {
@@ -589,8 +668,11 @@ export class SimulationEngine {
         // Temperature: global anomaly shift, latitude, lapse rate, UHI, albedo and aerosol suppression.
         const lapse = 6.5 * Math.max(0, elev) * (ELEVATION_METERS_PER_UNIT / 1000);
         let temp = b.temperature[i]! + dAnomaly;
+        // Polar amplification: high latitudes warm faster than the tropics as the
+        // anomaly grows, and cool more slowly when the planet is in a cold state.
+        const polarAmp = 1 + 1.15 * smoothstep(42, 78, absLat) * (this.anomalyC >= 0 ? 1 : 0.5);
         const localTarget =
-          latBase + this.anomalyC - lapse + 2.4 * pop - 7 * Math.max(0, b.albedo[i]! - 0.3) - 6 * aer;
+          latBase + this.anomalyC * polarAmp - lapse + 2.4 * pop - 7 * Math.max(0, b.albedo[i]! - 0.3) - 6 * aer;
         temp += (localTarget - temp) * clamp(0.58 * dt, 0, 1);
 
         // Cryosphere growth / melt.
@@ -756,16 +838,36 @@ export class SimulationEngine {
         } else {
           const dVeg = veg - prevVeg;
           const growthFlux = dVeg > 0 ? -dVeg * 0.55 : -dVeg * 0.4;
-          flux = growthFlux + fire * 0.85 - ice * 0.002;
+          // Gross primary production (CO2 + water + thermal niche + fertility) minus
+          // autotrophic/soil respiration (increases with temperature and dryness).
+          const fert = this.fertility[i]!;
+          const gpp =
+            0.17 *
+            prevVeg *
+            (0.45 + 0.55 * fert) *
+            co2Fert *
+            smoothstep(0.08, 0.5, moistureNext) *
+            smoothstep(-8, 8, temp) *
+            (1 - 0.45 * smoothstep(32, 44, temp));
+          const respiration =
+            0.09 *
+              prevVeg *
+              Math.exp(0.032 * clamp(temp - 15, -25, 25)) *
+              (0.72 + 0.55 * (1 - moistureNext)) +
+            0.001;
+          flux = growthFlux + fire * 0.85 - ice * 0.002 - gpp + respiration;
         }
+
+        // Permafrost thaw releases both CO2 and CH4 from high-latitude soils once the
+        // local mean temperature rises above freezing.
+        if (!isOcean && elev > 0.015 && absLat > 50) {
+          const thaw = smoothstep(-2, 3, temp) * (0.35 + 0.65 * moistureNext);
+          thawWeighted += thaw * areaW;
+          flux += thaw * 0.006;
+        }
+
         flux -= dac * 0.8;
         flux = clamp(flux, -1, 1);
-
-        // Permafrost methane precursor integral (high-latitude land warming above freezing).
-        if (!isOcean && elev > 0.015 && absLat > 50) {
-          const thaw = smoothstep(-2, 3, temp) * (0.35 + 0.65 * moistureNext) * areaW;
-          thawWeighted += thaw;
-        }
 
         if (stormNext > 0.35) stormCount += 1;
         if (fire > 0.05) fireCount += 1;
@@ -777,6 +879,7 @@ export class SimulationEngine {
         b.albedo[i] = albedo;
         b.carbonFlux[i] = flux;
         b.precipitation[i] = precip;
+        b.cloud[i] = this.computeCloudCover(latDeg, moistureNext, precip, stormNext);
       }
     }
 
@@ -787,6 +890,10 @@ export class SimulationEngine {
     const thawMean = thawWeighted / Math.max(1e-6, this.areaWeightTotal());
     const methaneSource = 0.5 + 9.6 * Math.max(0, this.params.emissionsGtCPerYr) + 70 * thawMean;
     this.ch4Ppb = clamp(this.ch4Ppb + (methaneSource - (this.ch4Ppb - BASELINE_CH4_PPB) / 12) * dt, 500, 6000);
+    if (thawMean > 0.0005 && !this.fired.has('permafrost-thaw')) {
+      this.fired.add('permafrost-thaw');
+      this.pushEvent('warning', `PERMAFROST THAW FEEDBACK · HIGH-LATITUDE CARBON MOBILISING · THAW INDEX ${thawMean.toFixed(2)}`);
+    }
 
     this.year += dt;
     this.recomputeAggregates();

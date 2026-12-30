@@ -128,8 +128,9 @@ vec3 naturalLayer(Fields f, float ndl, float day, vec3 N, vec3 V) {
   float oceanMask = 1.0 - step(0.0, f.elevation);
   vec3 H = normalize(uSunDir + V);
   float nh = max(dot(N, H), 0.0);
-  float spec = pow(nh, 300.0) * 0.28;
-  float glint = spec * oceanMask * (1.0 - smoothstep(0.2, 0.7, f.ice)) * day;
+  float spec = pow(nh, 360.0) * 0.22;
+  float oceanSparkle = 0.55 + 0.45 * vnoise(vUv * vec2(620.0, 310.0) + vec2(uTime * 0.02, 0.0));
+  float glint = spec * oceanMask * (1.0 - smoothstep(0.2, 0.7, f.ice)) * day * oceanSparkle;
 
   vec3 lit = col * (0.028 + day * 1.18);
   lit += vec3(1.0, 0.93, 0.82) * glint;
@@ -461,26 +462,35 @@ void main() {
   vec3 drift = vec3(uTime * 0.006, 0.0, uTime * 0.004);
   float base = fbm3(p * 3.3 + drift + vec3(0.0, uTime * 0.002, 0.0));
   float detail = fbm3(p * 8.5 - drift * 2.0);
-  float density = mix(base, detail, 0.35) * 1.02 + band * 0.82 - 0.64 + uCloudBias * 0.35 + precip * 0.18;
+  vec2 texel = vec2(1.0 / 160.0, 1.0 / 80.0);
+  float stormE = texture2D(uTexC, vUv + vec2(texel.x * 1.5, 0.0)).r;
+  float stormW = texture2D(uTexC, vUv - vec2(texel.x * 1.5, 0.0)).r;
+  float stormN = texture2D(uTexC, vUv + vec2(0.0, texel.y * 1.5)).r;
+  float stormS = texture2D(uTexC, vUv - vec2(0.0, texel.y * 1.5)).r;
 
-  // Tight spiralling cyclone structure: rotate sample offsets around storm-energy peaks.
-  float spiral = 0.0;
-  if (storm > 0.22) {
-    float angle = atan(p.z, p.x) + uTime * 0.22;
-    vec3 swirlP = vec3(cos(angle) * p.x - sin(angle) * p.z, p.y, sin(angle) * p.x + cos(angle) * p.z);
-    vec3 offset = normalize(swirlP) - p;
-    float s1 = texture2D(uTexC, vUv + offset.xz * 0.045).r;
-    float s2 = texture2D(uTexC, vUv + offset.xz * 0.085).r;
-    float s3 = texture2D(uTexC, vUv - offset.xz * 0.11).r;
-    float arms = 0.5 + 0.5 * sin(atan(swirlP.z, swirlP.x) * 3.0 + s1 * 9.0 - uTime * 1.4);
-    spiral = storm * (0.45 + 0.4 * arms) + s2 * storm * 0.5 + s3 * storm * 0.35;
-    density += spiral * 0.62;
+  float density = mix(base, detail, 0.42) * 1.05 + band * 0.82 - 0.64 + uCloudBias * 0.35 + precip * 0.18;
+
+  // Cyclones: swirl high-detail cloud bands around the local storm-field gradient and
+  // clear a small eye at the pressure peak. The pattern is anchored to each storm cell,
+  // never to the planet's rotation axis.
+  if (storm > 0.2) {
+    vec2 grad = vec2(stormE - stormW, (stormN - stormS) * 2.0);
+    float gradMag = length(grad);
+    vec2 dir = grad / max(gradMag, 1e-4);
+    vec2 tang = vec2(-dir.y, dir.x);
+    float phase = uTime * 0.55;
+    vec2 rot = dir * cos(phase) + tang * sin(phase);
+    vec2 reach = rot * texel * (1.8 + 2.6 * storm);
+    float armA = texture2D(uTexC, vUv + reach).r;
+    float armB = texture2D(uTexC, vUv - reach).r;
+    float arms = smoothstep(0.06, 0.5, armA - armB + 0.22);
+    density += storm * (0.26 + 0.34 * arms + 0.22 * detail) * smoothstep(0.2, 0.55, storm);
+    float eye = smoothstep(0.62, 0.9, storm) * (1.0 - smoothstep(0.04, 0.22, gradMag));
+    density -= eye * 0.32;
   }
-  float eyeMask = smoothstep(0.78, 0.97, storm) * (1.0 - smoothstep(0.0, 0.09, length(p.xz)));
-  density -= eyeMask * 0.3;
 
   float alpha = smoothstep(0.3, 0.64, density);
-  alpha = clamp(alpha * (0.62 + 30.0 * storm * 0.01), 0.0, 0.96);
+  alpha = clamp(alpha * (0.64 + 30.0 * storm * 0.01), 0.0, 0.94);
 
   vec3 N = normalize(vNormalW);
   vec3 L = normalize(uSunDir);

@@ -68,6 +68,10 @@ export class PlanetScene {
   private readonly worldUpVec = new THREE.Vector3(0, 1, 0);
   private readonly reducedMotion: boolean;
   private lastNarrow = false;
+  private basePixelRatio = 1;
+  private renderScale = 1;
+  private frameMsEma = 16;
+  private qualityElapsed = 0;
 
   private layerMode: LayerMode = LayerMode.Natural;
   private brushTool: BrushTool = 'inspect';
@@ -113,13 +117,17 @@ export class PlanetScene {
       antialias: true,
       alpha: false,
       powerPreference: 'high-performance',
-      preserveDrawingBuffer: true,
+      // No preserveDrawingBuffer: snapshots call renderNow() immediately before reading
+      // the frame, so the browser can swap the buffer cleanly and skip a full readback copy.
+      preserveDrawingBuffer: false,
+      stencil: false,
     });
     this.renderer = renderer;
     renderer.setClearColor(0x07090c, 1);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.NoToneMapping;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.basePixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    renderer.setPixelRatio(this.basePixelRatio);
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
@@ -327,6 +335,32 @@ export class PlanetScene {
 
     this.updateAudio(dt);
     this.renderer.render(this.scene, this.camera);
+
+    // Adaptive resolution: keep the frame rate smooth on weaker GPUs and high-DPI
+    // displays by nudging the render scale, with hysteresis so it does not oscillate.
+    const rawMs = Number.isFinite(rawDt) ? Math.min(rawDt * 1000, 250) : 16;
+    this.frameMsEma += (rawMs - this.frameMsEma) * 0.08;
+    this.qualityElapsed += dt;
+    if (this.qualityElapsed >= 2.0) {
+      this.qualityElapsed = 0;
+      let nextScale = this.renderScale;
+      if (this.frameMsEma > 26 && this.renderScale > 0.7) {
+        nextScale = Math.max(0.7, this.renderScale * 0.88);
+      } else if (this.frameMsEma < 13 && this.renderScale < 1) {
+        nextScale = Math.min(1, this.renderScale + 0.06);
+      }
+      if (Math.abs(nextScale - this.renderScale) > 0.005) {
+        this.renderScale = nextScale;
+        this.applyRenderQuality();
+      }
+    }
+  }
+
+  private applyRenderQuality(): void {
+    const w = Math.max(1, this.container.clientWidth);
+    const h = Math.max(1, this.container.clientHeight);
+    this.renderer.setPixelRatio(this.basePixelRatio * this.renderScale);
+    this.renderer.setSize(w, h, false);
   }
 
   private updateAudio(_dt: number): void {
@@ -398,7 +432,8 @@ export class PlanetScene {
     const aspect = w / h;
     this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.basePixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    this.renderer.setPixelRatio(this.basePixelRatio * this.renderScale);
     this.renderer.setSize(w, h, false);
 
     // Fit the whole sphere inside narrow/portrait viewports instead of cropping it.
@@ -501,12 +536,23 @@ export class PlanetScene {
   // ---------------------------------------------------------------------------
 
   /** Used by QA scripts and the snapshot exporter to verify the scene without React state. */
-  getDebugState(): { layer: number; distance: number; hoverCell: { gx: number; gy: number } | null; markers: number } {
+  getDebugState(): {
+    layer: number;
+    distance: number;
+    hoverCell: { gx: number; gy: number } | null;
+    markers: number;
+    renderScale: number;
+    pixelRatio: number;
+    frameMsEma: number;
+  } {
     return {
       layer: this.layerMode,
       distance: this.camera.position.length(),
       hoverCell: this.hoverHit ? latLonToCell(this.hoverLat, this.hoverLon) : null,
       markers: this.engine.markers.length,
+      renderScale: this.renderScale,
+      pixelRatio: this.basePixelRatio * this.renderScale,
+      frameMsEma: this.frameMsEma,
     };
   }
 
