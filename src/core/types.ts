@@ -37,6 +37,7 @@ export interface GridBuffers {
   stormEnergy: Float32Array; // convective cyclone potential [0.0 .. 1.0]
   fire: Float32Array; // active wildfire intensity [0.0 .. 1.0]
   albedo: Float32Array; // effective surface reflectance [0.05 .. 0.90]
+  cloud: Float32Array; // cloud cover fraction [0.0 .. 1.0]
   aerosol: Float32Array; // volcanic / mirror cooling veil [0.0 .. 1.0]
   dacMask: Float32Array; // placed Direct Air Capture density [0.0 .. 1.0]
 }
@@ -99,7 +100,7 @@ export interface HistoryPoint {
   tempAnomalyC: number;
   co2Ppm: number;
   iceCoverPct: number;
-  seaLevelM: number;
+  seaLevelAnomalyM: number;
   radiativeForcingWm2: number;
   planetaryAlbedo: number;
 }
