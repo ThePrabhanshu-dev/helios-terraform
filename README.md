@@ -46,19 +46,20 @@ Mouse: drag to orbit, wheel / pinch to zoom, move to track a cell, click to insp
 
 ### Engine
 
-`src/core/SimulationEngine.ts` owns all state in typed arrays. The planetary lattice is `160 × 80` (`12,800` cells, `2.25°` resolution) with 15 `Float32Array(12800)` buffers in `GridBuffers`:
+`src/core/SimulationEngine.ts` owns all state in typed arrays. The planetary lattice is `160 × 80` (`12,800` cells, `2.25°` resolution) with 16 `Float32Array(12800)` buffers in `GridBuffers`:
 
-`elevation`, `temperature`, `moisture`, `aerosol`, `ice`, `vegetation`, `cloud`, `precipitation`, `windU`, `windV`, `albedo`, `carbonFlux`, `population`, `stormEnergy`, `fire`.
+`elevation`, `temperature`, `moisture`, `aerosol`, `ice`, `vegetation`, `cloud`, `precipitation`, `windU`, `windV`, `albedo`, `carbonFlux`, `population`, `stormEnergy`, `fire`, `dacMask`.
 
 The engine evolves the planet year by year with:
 
-- a radiative-balance core: greenhouse forcing from CO₂ / CH₄, solar and aerosol forcing, Planck response, and a lagged ocean heat term;
-- calibrated albedo feedbacks: surface albedo, ice/snow cover, cloud albedo and vegetation cover;
-- atmospheric and oceanic heat transport, elevation and latitude lapse rates, seasonal solar geometry and diurnal shading;
+- a radiative-balance core: greenhouse forcing from CO₂ / CH₄, solar and aerosol forcing, Planck response, a lagged ocean heat term, a **global surface ice-albedo feedback** referenced to the pre-industrial surface albedo of 0.30 (capped at ±5 W/m² so a snowball state stays cold and a warm world darkens), and a **cloud shortwave term**;
+- **cloud–radiation coupling**: cloud cover is a diagnostic of moisture, precipitation, storm activity and the ITCZ / storm-track circulation belts. Each cell uses a two-layer shortwave albedo (cloud over surface), and the global **planetary albedo** is the area-weighted top-of-atmosphere albedo. Cloud cover and cloud reflectance changes, compared with the pre-industrial cloud state (cover 0.37, reflectance 0.52), enter the energy balance as a direct shortwave forcing (capped at ±8 W/m²). More cloud raises planetary albedo and cools the planet; less cloud warms it. The `cloudAlbedoBias` control changes both cloud cover and cloud reflectance, and is no longer counted a second time in aerosol forcing;
+- **polar amplification**: high latitudes warm faster than the tropics as the anomaly grows, with a weaker polar response in cold states;
+- a calibrated thermal field with surface albedo, elevation/latitude lapse rates, urban heat islands, aerosol veiling, seasonal solar geometry and diurnal shading;
 - a hydrological cycle with Clausius–Clapeyron moisture capacity, orographic rain shadows, precipitation, storms and soil moisture;
-- a carbon cycle with emissions, land and ocean sinks, direct air capture, wildfire release, plus ocean pH and sea-level response (steric + ice melt);
+- a **carbon cycle with explicit land physiology**: gross primary production responds to CO₂ fertilisation, local fertility, moisture and temperature; respiration rises with temperature and dryness; growth and dieback, wildfire release, ocean uptake, direct air capture and **permafrost CO₂ / CH₄ release** complete the budget; ocean pH and sea level respond (steric lag + ice melt);
 - a biosphere layer with biome classification, vegetation growth limits, wildfire spread, urban heat and land-use change;
-- stochastic but deterministic cyclogenesis and a storm life-cycle, seeded from the planet seed;
+- stochastic but deterministic cyclogenesis and a storm life-cycle, seeded from the planet seed, with a one-time permafrost thaw warning event when high-latitude carbon mobilises;
 - 7 scenario presets: Holocene, Current State, 2050 High Emissions, Hothouse, Snowball, Volcanic Winter, Rewilded 2060, covering 1850–2300.
 
 Every metric in the UI — KPI tiles, sparklines, event ledger, inspector, cutaway callouts and postcard footer — is computed from those buffers. The engine runs deterministic fixed sub-steps with capped per-frame catch-up so the same seed, scenario and inputs evolve identically in the browser and in `npm run sim:check`.
@@ -75,7 +76,14 @@ Every metric in the UI — KPI tiles, sparklines, event ledger, inspector, cutaw
 6. **Topography** — hypsometric tints, bathymetry and elevation contours.
 7. **Carbon Flux** — green sinks, iron-red emitters and neutral flux.
 
-The scene also includes an atmospheric rim shell, a cloud shell with storm systems, a star field, a wind particle layer, and geodesic reticles and event markers drawn in 3D.
+The scene also includes an atmospheric rim shell, a cloud shell with storm systems, a star field, a wind particle layer, and geodesic reticles and event markers drawn in 3D. Clouds are built from layered 3D noise plus circulation bands; cyclone cloud bands and eyes are anchored to the local storm-field gradient in each storm cell rather than to the planet's rotation axis. Ocean glints are broken up by animated surface noise.
+
+### Rendering performance
+
+- **Adaptive resolution:** the scene tracks a smoothed frame time and adjusts the render scale between `0.7` and `1.0` of the device pixel ratio (capped at 2). It steps down when the smoothed frame exceeds 26 ms and recovers when it falls below 13 ms, with hysteresis so it does not oscillate. The UI stays at native DOM resolution.
+- **No drawing-buffer readback copy:** the WebGL context runs with `preserveDrawingBuffer: false`. PNG export calls a fresh `renderNow()` and composites the frame in the same JS task.
+- **Bounded work:** texture packing runs at most once per frame, simulation catch-up is capped, particle counts and marker geometry are fixed, and rendering stops while the tab is hidden.
+- **Inspection:** `PlanetScene.getDebugState()` (exposed on the dev-only `window.__HELIOS__` handle) reports `renderScale`, `pixelRatio` and `frameMsEma` alongside camera and marker state. The production build omits that handle.
 
 ### Interaction surface
 
@@ -138,7 +146,7 @@ npm run build
 npm run sim:check
 ```
 
-`sim:check` verifies high-emissions 100-year finiteness and warming, ice-loss direction, sea-level and CO₂ response, storm life-cycle bounds, history caps, event generation, timeline seeking to 2300, all scenarios, share-link round trip, and rejection of malformed seeds/JSON.
+`sim:check` verifies high-emissions 100-year finiteness and warming, ice-loss direction, sea-level and CO₂ response, storm life-cycle bounds, history caps, event generation, timeline seeking to 2300, all scenarios, share-link round trip, and rejection of malformed seeds/JSON. It also checks that CO₂ fertilisation strengthens the land sink, that the permafrost thaw event fires under the hothouse preset, and that the snowball preset stays cold under the albedo feedback. For the cloud coupling it checks that cloud cover is populated, that clouds raise planetary albedo above the surface albedo, and that a controlled high-cloud versus low-cloud experiment shows more cloud cover, higher planetary albedo and a cooler temperature, with cloud cover kept in `0..1`.
 
 Browser checks completed on the development build:
 
@@ -150,7 +158,8 @@ Browser checks completed on the development build:
 - Audio graph starts, reaches master gain, and suspends on mute.
 - Share link reload restores scenario, seed, year, layer and forcing; JSON export → import round-trips; invalid JSON is rejected; PNG postcard composes at 1600×1128 with telemetry footer.
 - WebGL context loss switches to the CPU fallback; hover and brush placement work there.
-- Known environment note: the cloud QA browser renders WebGL in software, so its “frame time” readout is around 160–200 ms. That is a headless renderer limit, not a measured GPU frame time.
+- Follow-up QA (adaptive quality and cloud shader): the shader compiled without console errors, layer switching and brush input still worked, PNG capture succeeded with `preserveDrawingBuffer: false` (1600×1128, correct filename), and the render scale stepped down from 1.0 to 0.70 under the software renderer as designed.
+- Known environment note: the cloud QA browser renders WebGL in software, so its “frame time” readout is around 160–200 ms. That is a headless renderer limit, not a measured GPU frame time. A real-GPU run is still needed to confirm the target frame rate and the adaptive scale behavior on actual hardware; no GPU claim is made from this environment.
 
 ## Deployment
 

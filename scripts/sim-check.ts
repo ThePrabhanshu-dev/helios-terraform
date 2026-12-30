@@ -77,6 +77,83 @@ engine.clearMarkers();
 check(engine.markers.length === 0, 'clear markers empties markers');
 engine.loadScenario('current', 20261230);
 
+// Carbon-cycle structure: CO2 fertilisation must strengthen the land sink, and the
+// albedo feedback must keep a snowball world cold while amplifying a warm world.
+function weightedLandFlux(e: SimulationEngine): number {
+  let sum = 0;
+  let weight = 0;
+  for (let gy = 0; gy < 80; gy += 1) {
+    const w = Math.cos((((gy + 0.5) / 80) * 180 - 90) * Math.PI / 180);
+    for (let gx = 0; gx < GRID_W; gx += 1) {
+      const i = gy * GRID_W + gx;
+      if (e.buffers.elevation[i]! > 0) {
+        sum += e.buffers.carbonFlux[i]! * w;
+        weight += w;
+      }
+    }
+  }
+  return sum / Math.max(1e-6, weight);
+}
+function weightedAreaMean(field: Float32Array): number {
+  let sum = 0;
+  let weight = 0;
+  for (let gy = 0; gy < 80; gy += 1) {
+    const w = Math.cos((((gy + 0.5) / 80) * 180 - 90) * Math.PI / 180);
+    for (let gx = 0; gx < GRID_W; gx += 1) {
+      sum += field[gy * GRID_W + gx]! * w;
+      weight += w;
+    }
+  }
+  return sum / Math.max(1e-6, weight);
+}
+engine.loadScenario('holocene', 20261230);
+const holoceneCloud = weightedAreaMean(engine.buffers.cloud);
+const holoceneSurfaceAlbedo = weightedAreaMean(engine.buffers.albedo);
+check(holoceneCloud > 0.2 && holoceneCloud < 0.8, 'cloud cover field is populated');
+check(
+  engine.telemetry.planetaryAlbedo > holoceneSurfaceAlbedo + 0.01,
+  'clouds raise planetary albedo above the surface albedo',
+);
+const holoceneLandFlux = weightedLandFlux(engine);
+engine.loadScenario('high2050', 20261230);
+const highLandFlux = weightedLandFlux(engine);
+console.log('land carbon flux', { holocene: +holoceneLandFlux.toFixed(4), high2050: +highLandFlux.toFixed(4) });
+check(highLandFlux < holoceneLandFlux, 'CO2 fertilisation strengthens the land carbon sink');
+engine.loadScenario('hothouse', 20261230);
+for (let k = 0; k < 4; k += 1) engine.stepYears(25);
+check(engine.events.some((ev) => ev.label.includes('PERMAFROST')), 'permafrost thaw feedback event fires under hothouse');
+engine.loadScenario('snowball', 20261230);
+const snowStartTemp = engine.telemetry.tempAnomalyC;
+engine.stepYears(40);
+check(engine.telemetry.tempAnomalyC < 0 && engine.telemetry.tempAnomalyC < snowStartTemp + 2.0, 'snowball world stays cold under albedo feedback');
+
+// Cloud-radiation coupling: the same planet and emissions, with lower vs higher cloud
+// cover (through cloudAlbedoBias), must show higher albedo and a cooler climate.
+const cloudBaseForcing = {
+  emissionsGtCPerYr: 10.5,
+  solarMultiplier: 1.0,
+  oceanHeatUptake: 0.65,
+};
+const cloudLow = new SimulationEngine(20261230);
+const cloudHigh = new SimulationEngine(20261230);
+cloudLow.loadScenario('current', 20261230, { ...cloudBaseForcing, cloudAlbedoBias: -0.15 });
+cloudHigh.loadScenario('current', 20261230, { ...cloudBaseForcing, cloudAlbedoBias: 0.15 });
+cloudLow.stepYears(25);
+cloudHigh.stepYears(25);
+const lowCloudCover = weightedAreaMean(cloudLow.buffers.cloud);
+const highCloudCover = weightedAreaMean(cloudHigh.buffers.cloud);
+console.log('cloud forcing experiment', {
+  low: { cloud: +lowCloudCover.toFixed(3), albedo: +cloudLow.telemetry.planetaryAlbedo.toFixed(4), temp: +cloudLow.telemetry.tempAnomalyC.toFixed(2) },
+  high: { cloud: +highCloudCover.toFixed(3), albedo: +cloudHigh.telemetry.planetaryAlbedo.toFixed(4), temp: +cloudHigh.telemetry.tempAnomalyC.toFixed(2) },
+});
+check(highCloudCover > lowCloudCover + 0.01, 'more cloud forcing increases cloud cover');
+check(cloudHigh.telemetry.planetaryAlbedo > cloudLow.telemetry.planetaryAlbedo + 0.005, 'more cloud cover raises planetary albedo');
+check(cloudHigh.telemetry.tempAnomalyC < cloudLow.telemetry.tempAnomalyC - 0.5, 'more cloud cover cools the planet');
+check(
+  Array.from(cloudHigh.buffers.cloud).every((v) => v >= 0 && v <= 1),
+  'cloud cover stays within 0..1',
+);
+
 // 2050 High Emissions at speed: coupled feedbacks over 80 years.
 engine.loadScenario('high2050', 20261230);
 const start = { ...engine.telemetry };
