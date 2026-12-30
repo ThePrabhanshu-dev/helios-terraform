@@ -1,0 +1,145 @@
+--- a/src/core/SimulationEngine.ts
++++ b/src/core/SimulationEngine.ts
+@@ -78,6 +78,22 @@
+ const CLOUD_BIAS_COVER = 0.30;
+ const PREINDUSTRIAL_CLOUD_COVER = 0.37;
+ const CLOUD_FORCING_LIMIT_WM2 = 8;
++// Local cloud shading: a cell with more cloud than the global mean is cooler than
++// the zonal baseline, and a clearer cell is warmer. This term is zero-mean over the
++// globe, so it shapes the local climate without changing the global energy balance.
++const CLOUD_LOCAL_COUPLING_C = 3.0;
++const CLOUD_LOCAL_LIMIT_C = 2.5;
++// Water-vapour feedback: a warmer atmosphere holds more water vapour, which adds
++// greenhouse forcing. Capped so the feedback stays bounded in extreme states.
++const WATER_VAPOUR_FEEDBACK_WM2_PER_K = 0.45;
++const WATER_VAPOUR_FEEDBACK_LIMIT_WM2 = 5;
++// Land has a thinner mixed layer than the ocean, so land cells adjust faster.
++const LAND_THERMAL_RESPONSE = 0.66;
++const OCEAN_THERMAL_RESPONSE = 0.24;
++// Cyclones drift downwind with the steering flow (grid cells per simulated year).
++const STORM_DRIFT_CELLS = 4.2;
++const STORM_DRIFT_OCEAN_RETENTION = 0.95;
++const STORM_DRIFT_LAND_RETENTION = 0.55;
+ 
+ function ageTooOld(age: number, maxLife: number): boolean {
+   return age > maxLife;
+@@ -161,6 +177,7 @@
+   private fireNext = new Float32Array(CELL_COUNT);
+   private moistNext = new Float32Array(CELL_COUNT);
+   private stormNextBuf = new Float32Array(CELL_COUNT);
++  private stormAdvectBuf = new Float32Array(CELL_COUNT);
+   private mirrorMask = new Float32Array(CELL_COUNT);
+   private stormAge = new Float32Array(CELL_COUNT);
+   private fertility = new Float32Array(CELL_COUNT);
+@@ -174,6 +191,7 @@
+   private planetaryAlbedo = 0.3;
+   private meanSurfaceAlbedo = 0.3;
+   private meanCloudAlbedoAnomaly = 0;
++  private meanCloudCover = PREINDUSTRIAL_CLOUD_COVER;
+   private meanAerosol = 0.03;
+   private meanVegetation = 0.12;
+   private iceCoverPct = 0;
+@@ -499,6 +517,7 @@
+     let surfaceAlbedoSum = 0;
+     let toaAlbedoSum = 0;
+     let cloudAnomalySum = 0;
++    let cloudCoverSum = 0;
+     let iceSum = 0;
+     let aerosolSum = 0;
+     let vegSum = 0;
+@@ -512,6 +531,7 @@
+         total += w;
+         const surfaceAlbedo = b.albedo[i]!;
+         const cloud = clamp(b.cloud[i]!, 0, 1);
++        cloudCoverSum += w * cloud;
+         // Effective cloud fraction: cloud cover times its radiative efficiency.
+         const cloudEffect = cloud * CLOUD_RADIATIVE_EFFICIENCY;
+         // Two-layer shortwave albedo: cloud reflects over the surface below it.
+@@ -534,6 +554,7 @@
+     this.meanSurfaceAlbedo = surfaceAlbedoSum * inv;
+     this.planetaryAlbedo = toaAlbedoSum * inv;
+     this.meanCloudAlbedoAnomaly = cloudAnomalySum * inv;
++    this.meanCloudCover = cloudCoverSum * inv;
+     this.iceCoverPct = iceSum * inv * 100;
+     this.meanAerosol = aerosolSum * inv;
+     this.meanVegetation = vegSum * inv;
+@@ -547,7 +568,12 @@
+     // Cloud albedo bias acts through cloud cover and cloud reflectance in the
+     // shortwave balance (see stepYear), so it is not double-counted here.
+     const fAero = -4.2 * this.meanAerosol;
+-    return fCo2 + fCh4 + fSolar + fAero;
++    const fWaterVapour = clamp(
++      WATER_VAPOUR_FEEDBACK_WM2_PER_K * this.anomalyC,
++      -WATER_VAPOUR_FEEDBACK_LIMIT_WM2,
++      WATER_VAPOUR_FEEDBACK_LIMIT_WM2,
++    );
++    return fCo2 + fCh4 + fSolar + fAero + fWaterVapour;
+   }
+ 
+   private computeSeaLevel(): number {
+@@ -671,9 +697,16 @@
+         // Polar amplification: high latitudes warm faster than the tropics as the
+         // anomaly grows, and cool more slowly when the planet is in a cold state.
+         const polarAmp = 1 + 1.15 * smoothstep(42, 78, absLat) * (this.anomalyC >= 0 ? 1 : 0.5);
++        // Cloud shading relative to the global mean cloud cover (zero-mean).
++        const cloudShade = clamp(
++          -CLOUD_LOCAL_COUPLING_C * (clamp(b.cloud[i]!, 0, 1) - this.meanCloudCover),
++          -CLOUD_LOCAL_LIMIT_C,
++          CLOUD_LOCAL_LIMIT_C,
++        );
+         const localTarget =
+-          latBase + this.anomalyC * polarAmp - lapse + 2.4 * pop - 7 * Math.max(0, b.albedo[i]! - 0.3) - 6 * aer;
+-        temp += (localTarget - temp) * clamp(0.58 * dt, 0, 1);
++          latBase + this.anomalyC * polarAmp - lapse + 2.4 * pop - 7 * Math.max(0, b.albedo[i]! - 0.3) - 6 * aer + cloudShade;
++        const thermalResponse = isOcean ? OCEAN_THERMAL_RESPONSE : LAND_THERMAL_RESPONSE;
++        temp += (localTarget - temp) * clamp(thermalResponse * dt, 0, 1);
+ 
+         // Cryosphere growth / melt.
+         const threshold = isOcean ? -1.8 : 0.0;
+@@ -883,6 +916,11 @@
+       }
+     }
+ 
++    // Steer the freshly updated storm field downwind as a whole, so cyclones travel
++    // with the flow instead of staying on one cell. Retaining most of the energy over
++    // ocean and less over land keeps the storm count bounded.
++    this.advectStorms();
++
+     // Swap the advected fields into the public buffer references (no full-array copies).
+     this.finishFieldSwap();
+ 
+@@ -906,6 +944,26 @@
+     this.checkEvents();
+   }
+ 
++  /** Translates the updated storm field one downwind step (semi-Lagrangian). */
++  private advectStorms(): void {
++    const src = this.stormNextBuf;
++    const b = this.buffers;
++    for (let gy = 0; gy < GRID_H; gy += 1) {
++      for (let gx = 0; gx < GRID_W; gx += 1) {
++        const i = gy * GRID_W + gx;
++        const u = b.windU[i]!;
++        const v = b.windV[i]!;
++        let s = this.samplePeriodic(src, gx - u * STORM_DRIFT_CELLS, gy - v * STORM_DRIFT_CELLS);
++        if (s > 0.01) {
++          s *= b.elevation[i]! > 0 ? STORM_DRIFT_LAND_RETENTION : STORM_DRIFT_OCEAN_RETENTION;
++          s = Math.max(0, s - 0.005);
++        }
++        this.stormAdvectBuf[i] = s;
++      }
++    }
++    this.stormNextBuf.set(this.stormAdvectBuf);
++  }
++
+   /** Finalises buffer swaps after every cell has been written. */
+   private finishFieldSwap(): void {
+     const b = this.buffers;
+@@ -941,6 +999,7 @@
+     return this.samplePeriodic(this.buffers.elevation, gx, gy);
+   }
+ 
++
+   private samplePeriodic(field: Float32Array, gx: number, gy: number): number {
+     const wrappedX = ((gx % GRID_W) + GRID_W) % GRID_W;
+     const clampedY = clamp(gy, 0, GRID_H - 1.0001);
