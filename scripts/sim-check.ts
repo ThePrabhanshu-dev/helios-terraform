@@ -154,6 +154,130 @@ check(
   'cloud cover stays within 0..1',
 );
 
+// Local cloud shading: two identical planets with mirrored cloud fields (same
+// global mean cover) must cool the cloudy half and warm the clear half.
+const shadeA = new SimulationEngine(20261230);
+const shadeB = new SimulationEngine(20261230);
+shadeA.loadScenario('current', 20261230);
+shadeB.loadScenario('current', 20261230);
+for (let gy = 0; gy < 80; gy += 1) {
+  for (let gx = 0; gx < GRID_W; gx += 1) {
+    const i = gy * GRID_W + gx;
+    const west = gx < GRID_W / 2;
+    shadeA.buffers.cloud[i] = west ? 0.85 : 0.15;
+    shadeB.buffers.cloud[i] = west ? 0.15 : 0.85;
+  }
+}
+shadeA.stepYears(1);
+shadeB.stepYears(1);
+let westA = 0;
+let westB = 0;
+let westN = 0;
+for (let gy = 0; gy < 80; gy += 1) {
+  for (let gx = 0; gx < GRID_W / 2; gx += 1) {
+    const i = gy * GRID_W + gx;
+    westA += shadeA.buffers.temperature[i]!;
+    westB += shadeB.buffers.temperature[i]!;
+    westN += 1;
+  }
+}
+const shadeDelta = westA / westN - westB / westN;
+console.log('local cloud shading delta', +shadeDelta.toFixed(3));
+check(shadeDelta < -0.25, 'cloudier cells are locally cooler than clear cells');
+const shadeGlobalDelta = Math.abs(shadeA.telemetry.tempAnomalyC - shadeB.telemetry.tempAnomalyC);
+console.log('local cloud shading global delta', +shadeGlobalDelta.toFixed(4));
+check(shadeGlobalDelta < 0.5, 'local cloud shading has little effect on the global mean');
+
+// Water-vapour feedback: at the same state, a warmer anomaly must add greenhouse
+// forcing, and the term must stay capped.
+const wvEngine = new SimulationEngine(20261230);
+wvEngine.loadScenario('current', 20261230);
+const wv = wvEngine as unknown as { anomalyC: number; computeForcing(): number };
+wv.anomalyC = 0;
+const forcingAtZero = wv.computeForcing();
+wv.anomalyC = 2;
+const forcingAtTwo = wv.computeForcing();
+wv.anomalyC = 100;
+const forcingAtHundred = wv.computeForcing();
+console.log('water-vapour forcing delta', { atTwo: +(forcingAtTwo - forcingAtZero).toFixed(3), cap: +(forcingAtHundred - forcingAtZero).toFixed(3) });
+check(forcingAtTwo - forcingAtZero > 0.5, 'water-vapour feedback adds forcing as the planet warms');
+check(forcingAtHundred - forcingAtZero <= 5.01, 'water-vapour feedback stays capped');
+
+// Land-ocean thermal contrast: land must warm faster than ocean under the same forcing.
+const contrastEngine = new SimulationEngine(20261230);
+contrastEngine.loadScenario('current', 20261230);
+const tempBefore = contrastEngine.buffers.temperature.slice();
+contrastEngine.stepYears(30);
+let landWarmSum = 0;
+let landWarmWeight = 0;
+let oceanWarmSum = 0;
+let oceanWarmWeight = 0;
+for (let gy = 0; gy < 80; gy += 1) {
+  const w = Math.cos((((gy + 0.5) / 80) * 180 - 90) * Math.PI / 180);
+  for (let gx = 0; gx < GRID_W; gx += 1) {
+    const i = gy * GRID_W + gx;
+    const delta = contrastEngine.buffers.temperature[i]! - tempBefore[i]!;
+    if (contrastEngine.buffers.elevation[i]! > 0) {
+      landWarmSum += w * delta;
+      landWarmWeight += w;
+    } else {
+      oceanWarmSum += w * delta;
+      oceanWarmWeight += w;
+    }
+  }
+}
+const landWarming = landWarmSum / Math.max(1e-6, landWarmWeight);
+const oceanWarming = oceanWarmSum / Math.max(1e-6, oceanWarmWeight);
+console.log('land-ocean warming', { land: +landWarming.toFixed(3), ocean: +oceanWarming.toFixed(3) });
+check(landWarming > oceanWarming + 0.15, 'land warms faster than ocean');
+
+// Storm drift: compare a planet with a placed cyclone against an identical baseline
+// planet. The difference field's centre of mass must move downwind.
+const driftA = new SimulationEngine(20261230);
+const driftB = new SimulationEngine(20261230);
+driftA.loadScenario('current', 20261230);
+driftB.loadScenario('current', 20261230);
+let driftCell = { gx: 0, gy: 0, score: -1 };
+for (let gy = 0; gy < 80; gy += 1) {
+  for (let gx = 0; gx < GRID_W; gx += 1) {
+    const i = gy * GRID_W + gx;
+    const latDeg = ((gy + 0.5) / 80) * 180 - 90;
+    if (Math.abs(latDeg - 10) < 5 && driftA.buffers.elevation[i]! < -0.1) {
+      const score = driftA.buffers.moisture[i]!;
+      if (score > driftCell.score) driftCell = { gx, gy, score };
+    }
+  }
+}
+const driftLat = ((driftCell.gy + 0.5) / 80) * 180 - 90;
+const driftLon = ((driftCell.gx + 0.5) / GRID_W) * 360 - 180;
+const driftU = driftA.buffers.windU[driftCell.gy * GRID_W + driftCell.gx]!;
+const driftV = driftA.buffers.windV[driftCell.gy * GRID_W + driftCell.gx]!;
+driftA.applyBrush('cyclone', driftLat, driftLon, 8, 1);
+driftA.stepYears(1);
+driftB.stepYears(1);
+let driftX = 0;
+let driftY = 0;
+let driftMass = 0;
+for (let gy = 0; gy < 80; gy += 1) {
+  for (let gx = 0; gx < GRID_W; gx += 1) {
+    const i = gy * GRID_W + gx;
+    const d = driftA.buffers.stormEnergy[i]! - driftB.buffers.stormEnergy[i]!;
+    if (d > 0.02) {
+      let dx = gx - driftCell.gx;
+      if (dx > GRID_W / 2) dx -= GRID_W;
+      if (dx < -GRID_W / 2) dx += GRID_W;
+      driftX += dx * d;
+      driftY += (gy - driftCell.gy) * d;
+      driftMass += d;
+    }
+  }
+}
+const driftCx = driftX / Math.max(1e-6, driftMass);
+const driftCy = driftY / Math.max(1e-6, driftMass);
+const driftAlong = driftCx * driftU + driftCy * driftV;
+console.log('storm drift', { origin: driftCell, centre: { dx: +driftCx.toFixed(2), dy: +driftCy.toFixed(2) }, mass: +driftMass.toFixed(2), alongFlow: +driftAlong.toFixed(2) });
+check(driftMass > 0.1 && driftAlong > 0.5, 'cyclones drift downwind with the steering flow');
+
 // 2050 High Emissions at speed: coupled feedbacks over 80 years.
 engine.loadScenario('high2050', 20261230);
 const start = { ...engine.telemetry };
